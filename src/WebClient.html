@@ -1,0 +1,368 @@
+<script>
+(() => {
+  'use strict';
+  const { draw, element: el, svg } = DashboardCharts;
+  const byId = (id) => document.getElementById(id);
+  const state = { car: 'all', range: '30', request: 0, data: null, opening: true, action: false };
+  const hidden = new Set();
+  const wheelLabels = ['Front left', 'Front right', 'Rear left', 'Rear right'];
+  let stopCharts = () => {};
+  let toastTimer;
+
+  function rpc(method, ...args) {
+    return new Promise((resolve, reject) => {
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[method](...args);
+    });
+  }
+
+  function setTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    byId('theme').setAttribute('aria-label', theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
+    try { localStorage.setItem('car-dashboard-theme', theme); } catch (err) { /* Storage may be unavailable in an iframe. */ }
+  }
+
+  function toast(message, isError) {
+    const node = byId('toast');
+    node.className = 'toast surface' + (isError ? ' error' : '');
+    node.textContent = message;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => node.classList.add('is-hidden'), isError ? 9000 : 5000);
+  }
+
+  function setAction(active, button, title) {
+    state.action = active;
+    byId('refresh').disabled = active;
+    byId('analyze').disabled = active;
+    button.setAttribute('aria-busy', String(active));
+    const label = button.querySelector('span') || button;
+    label.textContent = title;
+  }
+
+  function refreshFilters() {
+    for (const [control, value] of [['vehicle-filter', state.car], ['range-filter', state.range]]) {
+      for (const button of byId(control).querySelectorAll('button')) {
+        button.setAttribute('aria-pressed', String(button.dataset.value === value));
+      }
+    }
+  }
+
+  function timeLabel(iso, withTime = true, withYear = true) {
+    if (!iso) return 'Unavailable';
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: state.data.meta.timezone, month: 'short', day: 'numeric',
+      ...(withYear && { year: 'numeric' }),
+      ...(withTime && { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }),
+    }).format(new Date(iso));
+  }
+
+  function timeTag(iso, withTime = true) {
+    const node = el('time', '', timeLabel(iso, withTime));
+    node.dateTime = iso;
+    return node;
+  }
+
+  function number(value, unit, digits = 0) {
+    if (!Number.isFinite(value)) return '—';
+    const reading = new Intl.NumberFormat('en-US', { maximumFractionDigits: digits }).format(value);
+    return reading + (unit === '%' ? '%' : unit ? ' ' + unit : '');
+  }
+
+  function metrics(values) {
+    const group = el('dl', 'metrics');
+    for (const [label, value] of values) {
+      const item = el('div');
+      const reading = el('dd', '', value);
+      if (value === '—') reading.setAttribute('aria-label', 'Unavailable');
+      item.append(el('dt', '', label), reading);
+      group.append(item);
+    }
+    return group;
+  }
+
+  function chip(text, variant, dot = false) {
+    const item = el('span', 'chip' + (variant ? ' ' + variant : ''));
+    if (dot) {
+      const indicator = el('span', 'state-dot');
+      indicator.setAttribute('aria-hidden', 'true');
+      item.append(indicator);
+    }
+    item.append(document.createTextNode(text));
+    return item;
+  }
+
+  function flagsList(flags, empty) {
+    const list = el('div', 'flags');
+    if (!flags.length) list.append(el('span', 'muted', empty));
+    for (const flag of flags) {
+      const item = chip(flag.text, flag.severity);
+      const level = el('span', 'sr-only', flag.severity === 'critical' ? 'Critical. ' : 'Advisory. ');
+      item.prepend(level);
+      list.append(item);
+    }
+    return list;
+  }
+
+  function tireDiagram(tires, car, threshold) {
+    const tile = el('figure', 'tire-tile');
+    const title = el('figcaption', 'tire-title', 'Tire pressure');
+    const { front, rear } = car.placard;
+    const placard = front === rear ? `Placard ${front} psi` : `Placard ${front} front · ${rear} rear psi`;
+    tile.append(title, el('span', 'tire-placard', placard));
+    const pressures = tires || [null, null, null, null];
+    const diagram = svg('svg', { viewBox: '0 0 168 105', class: 'tire-diagram', role: 'img' });
+    diagram.setAttribute('aria-label', pressures.map((value, i) => {
+      const target = i < 2 ? front : rear;
+      return `${wheelLabels[i]}: ${Number.isFinite(value) ? number(value, 'psi', 1) +
+        (value < target - threshold ? ', below placard threshold' : '') : 'no data'}`;
+    }).join('. '));
+    diagram.append(
+      svg('path', { d: 'M70 19Q70 7 84 7t14 12l4 14v43l-4 13q-2 7-14 7t-14-7l-4-13V33Z', class: 'car-shell' }),
+      svg('path', { d: 'M72 37l4-13h16l4 13-12-3Zm0 31 12 4 12-4-3 13H75Z', class: 'car-glass' }),
+      svg('path', { d: 'M74 45v17m20-17v17', fill: 'none', stroke: 'var(--line)', 'stroke-width': '1' }),
+    );
+    pressures.forEach((reading, index) => {
+      const left = index % 2 === 0;
+      const isFront = index < 2;
+      const hasData = Number.isFinite(reading);
+      const low = hasData && reading < (isFront ? front : rear) - threshold;
+      const variant = hasData ? low ? 'tire-low' : 'tire-good' : '';
+      const wheelX = left ? 60 : 100;
+      const tireY = isFront ? 22 : 67;
+      const textX = left ? 25 : 143;
+      diagram.append(
+        svg('rect', { x: wheelX, y: tireY, width: 8, height: 17, rx: 2.5, class: 'wheel',
+          fill: hasData ? low ? 'var(--warn)' : 'var(--good)' : 'var(--line)' }),
+        svg('text', { x: textX, y: tireY + 3, 'text-anchor': 'middle' }, ['FL', 'FR', 'RL', 'RR'][index]),
+        svg('text', { x: textX, y: tireY + 18, 'text-anchor': 'middle', class: 'pressure ' + variant },
+          number(reading, '', 1)),
+      );
+    });
+    tile.append(diagram);
+    if (!pressures.some(Number.isFinite)) tile.append(el('p', 'tire-empty', 'No tire readings available.'));
+    return tile;
+  }
+
+  function vehicleCard(car, status, meta) {
+    const card = el('article', 'surface vehicle-card');
+    card.style.setProperty('--car-color', car.color);
+    const heading = el('div', 'vehicle-heading');
+    const nameplate = el('div');
+    const name = el('h3', '', car.name);
+    name.id = 'vehicle-' + car.key;
+    card.setAttribute('aria-labelledby', name.id);
+    nameplate.append(name, el('p', 'model', car.label));
+    const seen = status?.lastSeen;
+    const stale = seen && Date.parse(meta.generatedAt) - Date.parse(seen) > meta.staleHours * 3600000;
+    const badge = chip(!seen ? 'No data' : stale ? 'Stale data' : 'Current', !seen || stale ? 'critical' : 'good', true);
+    if (seen) badge.title = 'Last seen ' + timeLabel(seen);
+    heading.append(nameplate, badge);
+
+    const body = el('div', 'vehicle-body');
+    const readings = el('div');
+    const fuel = el('div', 'fuel-tile');
+    fuel.append(el('span', 'metric-name', 'Fuel level'), el('strong', 'fuel-reading', number(status?.fuel, '%')),
+      el('span', 'fuel-gallons', Number.isFinite(status?.gallons) ?
+        `Est. ${number(status.gallons, 'gal', 1)} of ${number(car.tank, 'gal', 1)}` : 'Fuel volume unavailable'));
+    if (Number.isFinite(status?.fuel)) {
+      const track = el('div', 'fuel-bar');
+      const fill = el('span');
+      fill.style.width = `${Math.max(0, Math.min(100, status.fuel))}%`;
+      track.setAttribute('aria-hidden', 'true');
+      track.append(fill);
+      fuel.append(track);
+    }
+    readings.append(fuel, metrics([
+      ['12V battery', number(status?.volts, 'V', 2)], ['Coolant', number(status?.coolant, '°F')],
+      ['Outside', number(status?.outside, '°F')], ['Odometer (mi)', number(status?.odometer, '', 1)],
+    ]));
+    body.append(readings, tireDiagram(status?.tires, car, meta.references.tireDrop));
+
+    const foot = el('div', 'vehicle-foot');
+    const dtc = el('div', 'dtc-line');
+    dtc.append(el('span', 'muted', 'Trouble code'));
+    if (status?.code) {
+      dtc.append(el('strong', '', status.code), chip(status.active ? 'Active' : 'Historical', status.active ? 'critical' : ''));
+    } else {
+      dtc.append(el('span', '', seen ? 'None reported' : 'Unavailable'));
+    }
+    if (seen) {
+      const lastSeen = el('span', 'record-meta', 'Last seen ');
+      lastSeen.append(timeTag(seen));
+      dtc.append(lastSeen);
+    }
+    foot.append(dtc, flagsList(status?.flags || [], seen ? 'No flags reported.' : 'Waiting for vehicle telemetry.'));
+    card.append(heading, body, foot);
+    return card;
+  }
+
+  function record(title, at, meta, withTime = true, open = false) {
+    const details = el('details', 'record');
+    details.open = open;
+    const summary = el('summary');
+    summary.append(el('span', 'record-title', title));
+    if (at) summary.append(timeTag(at, withTime));
+    if (meta) summary.append(el('span', 'record-meta', ' · ' + meta));
+    const content = el('div', 'record-content');
+    details.append(summary, content);
+    return { details, content };
+  }
+
+  function renderRecords(data) {
+    const carName = (key) => data.vehicles.find((car) => car.key === key)?.name || 'Vehicle';
+    const events = byId('event-list');
+    events.replaceChildren();
+    byId('event-count').textContent = data.trouble.length ? `Showing ${data.trouble.length}` : '';
+    if (!data.trouble.length) events.append(el('p', 'empty', 'No trouble codes recorded in this date range.'));
+    data.trouble.forEach((row, index) => {
+      const item = record(`${row.code || 'Moment analysis'} · ${carName(row.car)}`, row.at, row.source, true, index === 0);
+      item.content.append(metrics([
+        ['Engine run', number(row.engineRun, 'min', 1)], ['Outside', number(row.outside, '°F')],
+        ['Coolant', number(row.coolant, '°F')], ['Fuel', number(row.fuel, '%')],
+        ['Since fill-up', number(row.sinceFill, 'min', 1)],
+      ]));
+      const highway = el('p', 'record-extra');
+      highway.append(el('strong', '', 'Highway before the event'), document.createTextNode('\n' +
+        (!row.highway || row.highway === 'none' ? 'No highway samples recorded.' : row.highway)));
+      item.content.append(highway);
+      if (row.notes) item.content.append(el('p', 'record-extra', row.notes));
+      events.append(item.details);
+    });
+    byId('p2196').classList.toggle('is-hidden', !data.p2196Note);
+    byId('p2196-body').textContent = data.p2196Note;
+
+    const health = byId('health-list');
+    health.replaceChildren();
+    byId('health-count').textContent = data.health.length ? `Showing ${data.health.length}` : '';
+    if (!data.health.length) health.append(el('p', 'empty', 'No saved health checks in this date range.'));
+    data.health.forEach((row) => {
+      const condition = row.flags.length ? `${row.flags.length} ${row.flags.length === 1 ? 'flag' : 'flags'}` : 'No flags';
+      const item = record(carName(row.car), row.at, condition, false);
+      item.content.append(metrics([
+        ['Fuel', number(row.fuel, '%')], ['Average 12V', number(row.volts, 'V', 2)],
+        ['Coolant peak', number(row.coolant, '°F')], ['Lowest tire', number(row.minTire, 'psi', 1)],
+      ]), flagsList(row.flags, 'No flags reported.'));
+      health.append(item.details);
+    });
+
+    const runs = byId('runs');
+    runs.replaceChildren();
+    if (!data.lastRun) {
+      runs.append(el('p', 'empty', 'No runs recorded yet.'));
+    } else {
+      const row = data.lastRun;
+      const current = el('div', 'run-row');
+      const variants = { ok: ['Succeeded', 'good'], skipped: ['Skipped', 'advisory'], error: ['Error', 'critical'] };
+      const [label, variant] = variants[row.result] || ['Recorded', ''];
+      current.append(chip(label, variant, true), el('strong', '', [row.fn, row.car].filter(Boolean).join(' · ')),
+        el('span', 'record-meta', timeLabel(row.at)));
+      runs.append(current);
+      for (const issue of data.errors) {
+        const item = record([issue.fn, issue.car].filter(Boolean).join(' · ') || 'Run', issue.at, issue.result);
+        item.content.append(el('p', 'record-extra', issue.message || 'No detail was recorded.'));
+        runs.append(item.details);
+      }
+    }
+  }
+
+  function render(data) {
+    const { meta } = data;
+    byId('updated').textContent = meta.updatedAt ? `Last updated ${timeLabel(meta.updatedAt)}` : 'No telemetry updates yet';
+    const grid = byId('vehicles');
+    grid.replaceChildren(...data.vehicles.map((car) => vehicleCard(car, data.status.find((row) => row.car === car.key), meta)));
+    byId('trend-summary').textContent = meta.range === 'all' ? 'All available dates' : `Last ${meta.range} days`;
+    stopCharts();
+    byId('content').classList.remove('is-hidden');
+    stopCharts = draw(byId('charts'), data, hidden);
+    renderRecords(data);
+  }
+
+  async function load() {
+    const request = ++state.request;
+    byId('error-banner').classList.add('is-hidden');
+    byId('content').setAttribute('aria-busy', 'true');
+    if (!state.opening) byId('loading-range').classList.remove('is-hidden');
+    refreshFilters();
+    try {
+      const data = await rpc('getDashboardData', { car: state.car, range: state.range });
+      if (request !== state.request) return;
+      state.data = data;
+      render(data);
+    } catch (err) {
+      if (request !== state.request) return;
+      byId('error-text').textContent = state.data
+        ? 'Could not update the dashboard. The previous view is still shown.'
+        : 'Could not load the dashboard. Try again in a moment.';
+      byId('error-banner').classList.remove('is-hidden');
+      if (!state.data) byId('updated').textContent = 'Telemetry unavailable';
+    } finally {
+      if (request === state.request) {
+        state.opening = false;
+        byId('skeleton').classList.add('is-hidden');
+        byId('loading-range').classList.add('is-hidden');
+        byId('content').setAttribute('aria-busy', 'false');
+        byId('refresh').disabled = state.action;
+      }
+    }
+  }
+
+  function bindFilter(id, key) {
+    byId(id).addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-value]');
+      if (!button || button.dataset.value === state[key]) return;
+      state[key] = button.dataset.value;
+      if (key === 'car' && state.car !== 'all') byId('analysis-car').value = state.car;
+      load();
+    });
+  }
+
+  byId('theme').addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
+  try { setTheme(localStorage.getItem('car-dashboard-theme') === 'light' ? 'light' : 'dark'); }
+  catch (err) { setTheme('dark'); }
+  bindFilter('vehicle-filter', 'car');
+  bindFilter('range-filter', 'range');
+  byId('retry').addEventListener('click', load);
+
+  byId('refresh').addEventListener('click', async () => {
+    if (state.action) return;
+    const button = byId('refresh');
+    setAction(true, button, 'Refreshing…');
+    try {
+      const result = await rpc('refreshNow');
+      toast(result.message, !result.ok);
+      await load();
+    } catch (err) {
+      toast('Refresh failed. Try again in a moment.', true);
+    } finally {
+      setAction(false, button, 'Refresh now');
+    }
+  });
+
+  byId('analysis-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (state.action) return;
+    const car = byId('analysis-car').value;
+    const date = new Date(byId('analysis-time').value);
+    if (!Number.isFinite(date.getTime()) || date.getTime() > Date.now()) {
+      toast('Choose a date and time in the past.', true);
+      return;
+    }
+    const button = byId('analyze');
+    setAction(true, button, 'Analyzing…');
+    try {
+      const result = await rpc('analyzeMomentFromUi', car, date.toISOString());
+      toast(result.message, !result.ok);
+      if (result.ok) {
+        if (state.car !== 'all') state.car = car;
+        if (state.range !== 'all' && Date.now() - date.getTime() > Number(state.range) * 86400000) state.range = 'all';
+        await load();
+      }
+    } catch (err) {
+      toast('Analysis failed. Try again in a moment.', true);
+    } finally {
+      setAction(false, button, 'Analyze moment');
+    }
+  });
+
+  load();
+})();
+</script>

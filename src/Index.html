@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <link rel="icon" href="data:,">
+  <?!= webInclude_('WebStyles'); ?>
+</head>
+<body>
+  <div class="refraction" aria-hidden="true"></div>
+  <a class="skip-link" href="#main" target="_self">Skip to dashboard</a>
+  <header class="shell topbar">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 16v2m14-2v2M4.5 12l1.55-4.1A1.4 1.4 0 0 1 7.4 7h9.2a1.4 1.4 0 0 1 1.35.9L19.5 12M5 12h14a1.5 1.5 0 0 1 1.5 1.5v1.7l-.8.8H4.3l-.8-.8v-1.7A1.5 1.5 0 0 1 5 12Zm1.9 2h1.3m7.6 0h1.3"/>
+        </svg>
+      </span>
+      Car Dashboard
+    </div>
+    <nav class="jump-nav" aria-label="Dashboard sections">
+      <a href="#trends" target="_self">Trends</a><a href="#events" target="_self">Trouble codes</a><a href="#health" target="_self">Health</a>
+    </nav>
+    <button class="icon-button surface" id="theme" type="button" aria-label="Switch to light theme">
+      <svg class="sun-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M19 5l-1.4 1.4M6.4 17.6 5 19"/></svg>
+      <svg class="moon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" aria-hidden="true"><path d="M21 13.1A9 9 0 1 1 10.9 3 7 7 0 0 0 21 13.1Z"/></svg>
+    </button>
+  </header>
+  <main id="main" class="shell">
+    <div class="intro">
+      <div>
+        <h1>Garage overview</h1>
+        <p id="updated" class="muted">Reading the latest telemetry…</p>
+      </div>
+      <button id="refresh" type="button" class="primary" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10a8 8 0 1 0-.6 6m.6-11v5h-5"/></svg>
+        <span>Refresh now</span>
+      </button>
+    </div>
+    <div class="toolbar surface">
+      <div class="control">
+        <span class="control-label" id="vehicle-label">Vehicle</span>
+        <div id="vehicle-filter" class="segmented" role="group" aria-labelledby="vehicle-label">
+          <button type="button" data-value="all" aria-pressed="true">Both</button>
+          <button type="button" data-value="fusion" aria-pressed="false">Fusion</button>
+          <button type="button" data-value="hrv" aria-pressed="false">HR-V</button>
+        </div>
+      </div>
+      <div class="control">
+        <span class="control-label" id="range-label">Date range</span>
+        <div id="range-filter" class="segmented" role="group" aria-labelledby="range-label">
+          <button type="button" data-value="7" aria-pressed="false">7 days</button>
+          <button type="button" data-value="30" aria-pressed="true">30 days</button>
+          <button type="button" data-value="90" aria-pressed="false">90 days</button>
+          <button type="button" data-value="all" aria-pressed="false">All</button>
+        </div>
+      </div>
+      <span id="loading-range" class="muted is-hidden" role="status">Updating view…</span>
+    </div>
+    <div class="banner surface is-hidden" id="error-banner" role="alert">
+      <span id="error-text"></span><button type="button" class="secondary" id="retry">Retry</button>
+    </div>
+    <div id="skeleton" class="vehicle-grid" role="status" aria-label="Loading Car Dashboard">
+      <div class="surface loading-card" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+      <div class="surface loading-card" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+    </div>
+    <div id="content" class="is-hidden" aria-busy="true">
+      <section class="vehicle-grid" id="vehicles" aria-label="Vehicle status"></section>
+
+      <section class="main-section" id="trends" aria-labelledby="trends-heading">
+        <div class="section-heading"><h2 id="trends-heading">Trends</h2><span class="muted" id="trend-summary"></span></div>
+        <div id="charts" class="chart-grid"></div>
+      </section>
+
+      <div class="lower-grid">
+        <section class="main-section" id="events" aria-labelledby="events-heading">
+          <div class="section-heading"><h2 id="events-heading">Trouble codes</h2><span id="event-count" class="muted"></span></div>
+          <div class="surface records" id="event-list"></div>
+          <details class="surface note is-hidden" id="p2196">
+            <summary>Fusion · P2196 context</summary>
+            <p id="p2196-body"></p>
+          </details>
+        </section>
+        <section class="main-section" aria-labelledby="analysis-heading">
+          <div class="section-heading"><h2 id="analysis-heading">Analyze a moment</h2></div>
+          <form id="analysis-form" class="surface analysis-form">
+            <p class="muted">Look up the conditions leading up to a specific time.</p>
+            <label for="analysis-car">Vehicle</label>
+            <select id="analysis-car" required><option value="fusion">Fusion</option><option value="hrv">HR-V</option></select>
+            <label for="analysis-time">Date and time <span class="muted">(your local time)</span></label>
+            <input id="analysis-time" type="datetime-local" required>
+            <button class="secondary" id="analyze" type="submit">Analyze moment</button>
+          </form>
+        </section>
+      </div>
+
+      <section class="main-section" id="health" aria-labelledby="health-heading">
+        <div class="section-heading"><h2 id="health-heading">Health history</h2><span id="health-count" class="muted"></span></div>
+        <div class="surface records health-records" id="health-list"></div>
+      </section>
+      <section class="main-section runs-section" aria-labelledby="runs-heading">
+        <div class="section-heading"><h2 id="runs-heading">Recent runs</h2></div>
+        <div class="surface records" id="runs"></div>
+      </section>
+    </div>
+  </main>
+  <div id="toast" class="toast surface is-hidden" role="status" aria-live="polite"></div>
+  <?!= webInclude_('WebCharts'); ?>
+  <?!= webInclude_('WebClient'); ?>
+</body>
+</html>

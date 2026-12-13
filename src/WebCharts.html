@@ -1,0 +1,295 @@
+<script>
+const DashboardCharts = (() => {
+  const ns = 'http://www.w3.org/2000/svg';
+  const wheelNames = ['FL', 'FR', 'RL', 'RR'];
+  const wheelDashes = ['', '8 4', '2 4', '9 3 2 3'];
+  const hour = 3600000;
+  const day = 24 * hour;
+
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function svg(tag, attributes, text) {
+    const node = document.createElementNS(ns, tag);
+    for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function chartSpecs(data) {
+    const { meta, vehicles } = data;
+    const placards = vehicles.flatMap((car) => {
+      const { front, rear } = car.placard;
+      return front === rear ? [{ label: `${car.name} placard · ${front} psi`, value: front, dash: '6 4' }]
+        : [{ label: `${car.name} front · ${front} psi`, value: front, dash: '9 4' },
+          { label: `${car.name} rear · ${rear} psi`, value: rear, dash: '3 4' }];
+    });
+    const sampled = meta.historyBucketHours > 1;
+    return [
+      { id: 'fuel', title: 'Fuel level', subtitle: sampled ? 'Last reading per time bucket' : 'Last reading per hour',
+        rows: data.history, indices: [2], unit: '%', bounds: [0, 100], step: meta.historyBucketHours * hour },
+      { id: 'miles', title: 'Daily miles', subtitle: 'Distance driven per day',
+        rows: data.daily, indices: [2], unit: 'mi', type: 'bars', step: day },
+      { id: 'volts', title: '12V battery', subtitle: 'Daily average voltage',
+        rows: data.daily, indices: [3], unit: 'V', step: day,
+        references: [{ label: `${meta.references.volts} V reference`, value: meta.references.volts }] },
+      { id: 'coolant', title: 'Coolant peak', subtitle: 'Highest temperature recorded each day',
+        rows: data.daily, indices: [4], unit: '°F', step: day,
+        references: [{ label: `${meta.references.coolant} °F reference`, value: meta.references.coolant }] },
+      { id: 'tires', title: 'Tire pressures', subtitle: sampled ? 'Average pressure per time bucket' : 'Hourly pressure by wheel',
+        rows: data.history, indices: [3, 4, 5, 6], unit: 'psi', step: meta.historyBucketHours * hour, references: placards },
+      { id: 'mpg', title: 'Fuel economy', subtitle: 'Estimated miles per gallon between fill-ups',
+        rows: data.daily, indices: [5], unit: 'mpg', type: 'dots', step: day },
+    ];
+  }
+
+  function chartSeries(spec, vehicles) {
+    return vehicles.flatMap((vehicle) => spec.indices.map((column, index) => {
+      const points = spec.rows.filter((row) => row[1] === vehicle.key && Number.isFinite(row[column]))
+        .map((row) => [Date.parse(row[0]), row[column]]);
+      return {
+        key: `${spec.id}-${vehicle.key}-${index}`,
+        label: spec.id === 'tires' ? `${vehicle.name} ${wheelNames[index]}` : vehicle.name,
+        color: vehicle.color, dash: spec.id === 'tires' ? wheelDashes[index] : '', points,
+      };
+    })).filter((series) => series.points.length > 0);
+  }
+
+  function gridScale(min, max, bounds) {
+    if (bounds) return { low: bounds[0], high: bounds[1], step: (bounds[1] - bounds[0]) / 4 };
+    const spread = max - min || Math.max(Math.abs(max) * .12, .5);
+    if (max === min) { min -= spread / 2; max += spread / 2; }
+    const approx = spread / 4;
+    const magnitude = 10 ** Math.floor(Math.log10(approx));
+    const step = [1, 2, 2.5, 5, 10].find((factor) => factor * magnitude >= approx) * magnitude;
+    return { low: Math.floor(min / step) * step, high: Math.ceil(max / step) * step, step };
+  }
+
+  function nearestIndex(sorted, value) {
+    let low = 0;
+    let high = sorted.length - 1;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (sorted[middle] < value) low = middle + 1;
+      else high = middle;
+    }
+    return low > 0 && value - sorted[low - 1] <= sorted[low] - value ? low - 1 : low;
+  }
+
+  function renderPlot(container, spec, active, timeZone, announce) {
+    container.replaceChildren();
+    if (!active.length) {
+      const message = spec.id === 'tires' ? 'No tire pressure readings in this view.' : 'No readings in this view.';
+      container.append(element('p', 'empty', message));
+      container.removeAttribute('tabindex');
+      container.removeAttribute('aria-label');
+      return;
+    }
+
+    const width = container.clientWidth;
+    const height = 215;
+    const frame = { left: 42, right: width - 16, top: 14, bottom: 181 };
+    const allPoints = active.flatMap((series) => series.points);
+    const times = [...new Set(allPoints.map(([time]) => time))].sort((a, b) => a - b);
+    const references = spec.references || [];
+    const values = allPoints.map((point) => point[1]).concat(references.map((ref) => ref.value));
+    if (spec.type === 'bars') values.push(0);
+    const { low, high, step } = gridScale(Math.min(...values), Math.max(...values), spec.bounds);
+    const y = (value) => frame.bottom - (value - low) / (high - low) * (frame.bottom - frame.top);
+    const timePad = times.length === 1 ? spec.step : spec.type === 'bars' ? spec.step / 2 : 0;
+    const tMin = times[0] - timePad;
+    const tMax = times.at(-1) + timePad;
+    const x = (time) => frame.left + (time - tMin) / (tMax - tMin) * (frame.right - frame.left);
+    const timeAt = (pixel) => tMin + (pixel - frame.left) / (frame.right - frame.left) * (tMax - tMin);
+    const numbers = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+    const fullDate = new Intl.DateTimeFormat('en-US', {
+      timeZone, month: 'short', day: 'numeric', year: 'numeric',
+      ...(spec.step < day && { hour: 'numeric', minute: '2-digit' }),
+    });
+    const ticks = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      ...(tMax - tMin < day && times.length > 1 ? { hour: 'numeric', minute: '2-digit' }
+        : { month: 'short', day: 'numeric' }),
+    });
+    const graphic = svg('svg', { viewBox: `0 0 ${width} ${height}`, 'aria-hidden': 'true' });
+
+    for (let n = 0; n <= Math.round((high - low) / step); n++) {
+      const value = low + n * step;
+      const position = y(value);
+      graphic.append(
+        svg('line', { x1: frame.left, y1: position, x2: frame.right, y2: position, class: 'grid-line' }),
+        svg('text', { x: frame.left - 7, y: position + 4, 'text-anchor': 'end', class: 'plot-label' },
+          numbers.format(Math.abs(value) < 1e-10 ? 0 : value)),
+      );
+    }
+
+    const tickCount = times.length === 1 ? 1 : width < 415 ? 3 : 5;
+    for (let tick = 0; tick < tickCount; tick++) {
+      const stamp = tickCount === 1 ? times[0] : tMin + (tMax - tMin) * tick / (tickCount - 1);
+      const anchor = tickCount === 1 ? 'middle' : tick === 0 ? 'start' : tick === tickCount - 1 ? 'end' : 'middle';
+      graphic.append(svg('text', { x: x(stamp), y: 203, 'text-anchor': anchor, class: 'plot-label' }, ticks.format(stamp)));
+    }
+
+    for (const reference of references) {
+      graphic.append(svg('line', { x1: frame.left, y1: y(reference.value), x2: frame.right, y2: y(reference.value),
+        class: 'ref-line', 'stroke-dasharray': reference.dash || '6 4' }));
+    }
+
+    const barWidth = Math.max(.7, Math.min(18, (frame.right - frame.left) / Math.max(1, (tMax - tMin) / day) / active.length * .67));
+    active.forEach((series, index) => {
+      const color = series.color;
+      if (spec.type === 'bars') {
+        for (const [time, value] of series.points) {
+          const edge = x(time) - barWidth * active.length / 2 + index * barWidth;
+          graphic.append(svg('rect', { x: edge, y: y(value), width: barWidth * .94, height: Math.max(.8, y(0) - y(value)),
+            rx: barWidth > 4 ? 1.5 : 0, fill: color }));
+        }
+        return;
+      }
+      if (spec.type === 'dots' || series.points.length === 1) {
+        for (const [time, value] of series.points) graphic.append(svg('circle', { cx: x(time), cy: y(value), r: 3.7, fill: color }));
+        return;
+      }
+      const path = series.points.map(([time, value], point) => {
+        const gap = point === 0 || time - series.points[point - 1][0] > 3.5 * spec.step;
+        if (gap && (point === series.points.length - 1 || series.points[point + 1][0] - time > 3.5 * spec.step)) {
+          graphic.append(svg('circle', { cx: x(time), cy: y(value), r: 2.7, fill: color }));
+        }
+        return (gap ? 'M' : 'L') + x(time).toFixed(2) + ',' + y(value).toFixed(2);
+      }).join(' ');
+      graphic.append(svg('path', { d: path, fill: 'none', stroke: color, 'stroke-width': 2.1,
+        'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'stroke-dasharray': series.dash }));
+    });
+
+    const hover = svg('g', {});
+    graphic.append(hover);
+    const tooltip = element('div', 'tooltip is-hidden');
+    tooltip.setAttribute('aria-hidden', 'true');
+    container.append(graphic, tooltip);
+    container.tabIndex = 0;
+    container.setAttribute('role', 'group');
+    container.setAttribute('aria-label', `${spec.title} chart. Use the left and right arrow keys to explore readings.`);
+    let current = null;
+    const lookup = active.map((series) => new Map(series.points));
+    function show(index, keyboard) {
+      current = index;
+      const time = times[index];
+      const left = x(time);
+      hover.replaceChildren(svg('line', { x1: left, y1: frame.top, x2: left, y2: frame.bottom, class: 'cursor-line' }));
+      const date = fullDate.format(time);
+      tooltip.replaceChildren(element('strong', '', date));
+      const lines = [];
+      active.forEach((series, position) => {
+        const value = lookup[position].get(time);
+        if (value === undefined) return;
+        const reading = numbers.format(value) + (spec.unit === '%' ? '%' : ' ' + spec.unit);
+        const row = element('div', 'tooltip-row');
+        row.append(element('span', '', series.label), element('b', '', reading));
+        tooltip.append(row);
+        hover.append(svg('circle', { cx: left, cy: y(value), r: 3.3, fill: series.color, stroke: 'var(--inset)', 'stroke-width': 1.4 }));
+        lines.push(`${series.label} ${reading}`);
+      });
+      tooltip.classList.remove('is-hidden');
+      tooltip.style.left = `${Math.max(0, Math.min(width - tooltip.offsetWidth, left + 9))}px`;
+      if (keyboard) announce.textContent = [date, ...lines].join('. ');
+    }
+
+    function clear() {
+      current = null;
+      hover.replaceChildren();
+      tooltip.classList.add('is-hidden');
+    }
+
+    function point(event) {
+      const pixel = event.clientX - graphic.getBoundingClientRect().left;
+      show(nearestIndex(times, timeAt(pixel)), false);
+    }
+    graphic.addEventListener('pointermove', (event) => { if (event.pointerType !== 'touch') point(event); });
+    graphic.addEventListener('pointerdown', point);
+    graphic.addEventListener('pointerleave', (event) => {
+      if (event.pointerType !== 'touch' && document.activeElement !== container) clear();
+    });
+    container.onfocus = () => { if (current === null) show(times.length - 1, true); };
+    container.onblur = clear;
+    container.onkeydown = (event) => {
+      if (event.key === 'Escape') { clear(); return; }
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const movement = event.key === 'ArrowLeft' ? -1 : 1;
+      const index = event.key === 'Home' ? 0 : event.key === 'End' ? times.length - 1
+        : Math.max(0, Math.min(times.length - 1, (current ?? times.length - 1) + movement));
+      show(index, true);
+    };
+    if (document.activeElement === container) show(times.length - 1, true);
+  }
+
+  function draw(root, data, hidden) {
+    root.replaceChildren();
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => {
+      entries.forEach((entry) => redraws.get(entry.target)());
+    }) : null;
+    const redraws = new Map();
+    for (const spec of chartSpecs(data)) {
+      const card = element('article', 'surface chart-card');
+      const heading = element('h3', 'chart-title', spec.title);
+      heading.id = 'chart-' + spec.id;
+      card.setAttribute('aria-labelledby', heading.id);
+      const subtitle = element('p', 'chart-subtitle', spec.subtitle);
+      const plot = element('div', 'chart-plot');
+      const announce = element('span', 'sr-only');
+      announce.setAttribute('aria-live', 'polite');
+      const legend = element('div', 'legend');
+      legend.setAttribute('role', 'group');
+      legend.setAttribute('aria-label', spec.title + ' series');
+      const refs = element('div', 'references');
+      const series = chartSeries(spec, data.vehicles);
+      let lastWidth = 0;
+      const redraw = (force = false) => {
+        const width = plot.clientWidth;
+        if (!width || (!force && width === lastWidth)) return;
+        lastWidth = width;
+        const active = series.filter((item) => !hidden.has(item.key));
+        renderPlot(plot, spec, active, data.meta.timezone, announce);
+        if (series.length && !active.length) plot.firstChild.textContent = 'Select a series to show its readings.';
+      };
+      for (const item of series) {
+        const button = element('button');
+        button.type = 'button';
+        button.setAttribute('aria-pressed', String(!hidden.has(item.key)));
+        const key = element('span', 'legend-swatch');
+        key.style.color = item.color;
+        if (item.dash) key.style.borderTopStyle = 'dashed';
+        key.setAttribute('aria-hidden', 'true');
+        button.append(key, document.createTextNode(item.label));
+        button.addEventListener('click', () => {
+          if (hidden.has(item.key)) hidden.delete(item.key);
+          else hidden.add(item.key);
+          button.setAttribute('aria-pressed', String(!hidden.has(item.key)));
+          redraw(true);
+        });
+        legend.append(button);
+      }
+      if (series.length) {
+        for (const reference of spec.references || []) {
+          const item = element('span', 'reference-item');
+          const swatch = element('span', 'legend-swatch');
+          swatch.setAttribute('aria-hidden', 'true');
+          item.append(swatch, document.createTextNode(reference.label));
+          refs.append(item);
+        }
+      }
+      card.append(heading, subtitle, plot, announce, legend, refs);
+      root.append(card);
+      redraws.set(plot, redraw);
+      observer?.observe(plot);
+      redraw();
+    }
+    return () => observer?.disconnect();
+  }
+  return { draw, element, svg };
+})();
+</script>
